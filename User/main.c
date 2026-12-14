@@ -1,7 +1,7 @@
 /**
   ******************************************************************
   * @file    main.c
-  * @brief   野火 STM32F103 指南者：KEY1 控制 RGB-LED，KEY2 外部中断控制蜂鸣器
+  * @brief   野火 STM32F103 指南者：KEY1 控制 RGB-LED，KEY2 外部中断 + 串口命令控制蜂鸣器
   *
   * 依据《野火_指南者原理图_2020-05-06.pdf》：
   *   KEY1  -> PA0    按下 = 高电平（外部下拉，松开为低）
@@ -11,14 +11,18 @@
   *   BEEP  -> PA8    高电平响，低电平停（有源蜂鸣器 + 三极管驱动）
   *
   * 蜂鸣器（中断方式）：
-  *   1. KEY2 配置为 EXTI13 上升沿外部中断，按下进中断后翻转蜂鸣开关；
+  *   1. KEY2(PC13) 配置为 EXTI13 上升沿外部中断，中断里只置标志，翻转在主循环完成；
   *   2. TIM2 定时中断：蜂鸣开启时在中断服务函数里翻转 PA8 电平，
   *      产生固定频率蜂鸣音；关闭时把 PA8 拉低停止。
-  *   LED 仍由主循环轮询切换颜色。
+  *
+  * 串口命令（USART1 115200 8N1，回车发送）：
+  *   on  -> 开蜂鸣；off -> 关蜂鸣；led -> 切换 RGB 闪烁；help -> 打印命令列表。
   ******************************************************************
   */
 
 #include "stm32f10x.h"
+#include "usart.h"
+#include <string.h>
 
 /* ---------- 引脚定义 ---------- */
 #define KEY1_PORT        GPIOA
@@ -50,12 +54,14 @@
 static const uint16_t LedColorPins[3] = { LED_R_PIN, LED_G_PIN, LED_B_PIN };
 
 /* ---------- 状态变量 ---------- */
-static uint8_t  beep_on   = 0;   /* 0 = 停，1 = 蜂鸣中（由 KEY2 中断翻转） */
+static uint8_t  beep_on   = 0;   /* 0 = 停，1 = 蜂鸣中 */
 static uint8_t  blink_on  = 0;   /* 0 = 不闪，1 = 三色轮流闪烁 */
 static uint8_t  color_idx  = 0;   /* 0=红，1=绿，2=蓝 */
 static uint16_t tick       = 0;   /* 毫秒计数 */
 
-/* 简单毫秒延时（72MHz 下约 1ms，用于 LED 闪烁时基） */
+static volatile uint8_t key2_flag = 0;  /* KEY2 中断置位，主循环清除 */
+
+/* 简单毫秒延时（72MHz 下约 1ms，用于 LED 闪烁时基与按键消抖） */
 static void Delay_ms(uint32_t ms)
 {
     uint32_t i;
@@ -153,6 +159,11 @@ static void Hardware_Init(void)
 
     /* 蜂鸣音时基定时器 */
     BEEP_TIM2_Init();
+
+    /* 串口：USART1 115200，接收中断 + 回显 */
+    BSP_USART_Init();
+    USART_SendString("STM32 USART1 Ready (115200 8N1)\r\n");
+    USART_SendString("Commands: on / off / led / help\r\n");
 }
 
 /* 返回 1 表示检测到一个完整的“按下并松开”动作；按住不重复触发 */
@@ -178,6 +189,52 @@ static void LED_ShowColor(uint8_t index)
     GPIO_ResetBits(LED_PORT, LedColorPins[index]);    /* 当前颜色亮 */
 }
 
+static void Beep_On(void)
+{
+    beep_on = 1;
+}
+
+static void Beep_Off(void)
+{
+    beep_on = 0;
+    GPIO_ResetBits(BEEP_PORT, BEEP_PIN);               /* 停止时拉低 */
+}
+
+/* 处理串口收到的一行命令 */
+static void USART_ProcessCommand(void)
+{
+    char *cmd = (char *)USART_RxBuffer();
+
+    if (strcmp(cmd, "on") == 0) {
+        Beep_On();
+        USART_SendString("beep: ON\r\n");
+    } else if (strcmp(cmd, "off") == 0) {
+        Beep_Off();
+        USART_SendString("beep: OFF\r\n");
+    } else if (strcmp(cmd, "led") == 0) {
+        blink_on = !blink_on;
+        if (blink_on) {
+            color_idx = 0;
+            tick = 0;
+            LED_ShowColor(color_idx);
+            USART_SendString("led: BLINK\r\n");
+        } else {
+            GPIO_SetBits(LED_PORT, LED_PINS);
+            USART_SendString("led: OFF\r\n");
+        }
+    } else if (strcmp(cmd, "help") == 0) {
+        USART_SendString("on  - beep ON\r\n");
+        USART_SendString("off - beep OFF\r\n");
+        USART_SendString("led - toggle RGB blink\r\n");
+    } else {
+        USART_SendString("unknown command: ");
+        USART_SendString(cmd);
+        USART_SendString("\r\n");
+    }
+
+    USART_RxClear();
+}
+
 int main(void)
 {
     Hardware_Init();
@@ -189,10 +246,28 @@ int main(void)
             if (blink_on) {
                 color_idx = 0;
                 tick = 0;
-                LED_ShowColor(color_idx);             /* 立即亮红灯 */
+                LED_ShowColor(color_idx);
             } else {
-                GPIO_SetBits(LED_PORT, LED_PINS);     /* 全部熄灭 */
+                GPIO_SetBits(LED_PORT, LED_PINS);
             }
+        }
+
+        /* KEY2 中断标志：主循环消抖后翻转蜂鸣 */
+        if (key2_flag) {
+            Delay_ms(20);
+            if (GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN) == Bit_SET) {
+                if (beep_on) {
+                    Beep_Off();
+                } else {
+                    Beep_On();
+                }
+            }
+            key2_flag = 0;
+        }
+
+        /* 串口命令处理 */
+        if (USART_RxReady()) {
+            USART_ProcessCommand();
         }
 
         /* 每 500ms 切换到下一种颜色：红 -> 绿 -> 蓝 -> 红 ... */
@@ -208,18 +283,11 @@ int main(void)
 
 /* ===================== 中断服务函数 ===================== */
 
-/* KEY2(PC13) 外部中断：翻转蜂鸣开关 */
+/* KEY2(PC13) 外部中断：只置标志，具体翻转在主循环完成 */
 void EXTI15_10_IRQHandler(void)
 {
     if (EXTI_GetITStatus(EXTI_Line13) != RESET) {
-        /* 简易消抖：再次读到高电平才确认按下 */
-        Delay_ms(20);
-        if (GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN) == Bit_SET) {
-            beep_on = !beep_on;
-            if (!beep_on) {
-                GPIO_ResetBits(BEEP_PORT, BEEP_PIN);   /* 停止时拉低 */
-            }
-        }
+        key2_flag = 1;
         EXTI_ClearITPendingBit(EXTI_Line13);
     }
 }
