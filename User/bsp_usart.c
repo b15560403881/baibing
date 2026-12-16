@@ -47,10 +47,12 @@ void USART1_Config(void)
     USART_ITConfig(USART1, USART_IT_IDLE, ENABLE);   /* 一串结束时触发 */
     USART_Cmd(USART1, ENABLE);
 
-    NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
+    /* FreeRTOS 要求全局使用优先级组 4，且在 main() 中只配置一次，此处不再修改分组 */
+    (void)0;
 
     NVIC_InitStructure.NVIC_IRQChannel                   = USART1_IRQn;
-    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 2;
+    /* 数值 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY(5)，不与内核冲突 */
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 6;
     NVIC_InitStructure.NVIC_IRQChannelSubPriority        = 0;
     NVIC_InitStructure.NVIC_IRQChannelCmd                = ENABLE;
     NVIC_Init(&NVIC_InitStructure);

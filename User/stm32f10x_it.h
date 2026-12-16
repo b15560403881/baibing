@@ -40,10 +40,8 @@ void HardFault_Handler(void);
 void MemManage_Handler(void);
 void BusFault_Handler(void);
 void UsageFault_Handler(void);
-void SVC_Handler(void);
 void DebugMon_Handler(void);
-void PendSV_Handler(void);
-void SysTick_Handler(void);
+/* SVC_Handler / PendSV_Handler / SysTick_Handler 由 FreeRTOS(port.c) 提供，勿在此声明 */
 
 #ifdef __cplusplus
 }

@@ -1,198 +1,166 @@
 /**
-  ******************************************************************
+  ******************************************************************************
   * @file    main.c
-  * @brief   野火 STM32F103 指南者：串口命令控制 LED 和蜂鸣器
+  * @brief   FreeRTOS：1 个主任务(调度器) + 5 个相互独立的子任务
   *
-  * 引脚：
-  *   LED_R -> PB5, LED_G -> PB0, LED_B -> PB1（低电平点亮，共阳）
-  *   BEEP  -> PA8（高电平响，三极管驱动）
-  *   USART1: PA9(TX) / PA10(RX), 115200 8N1
+  * 本文件只负责：硬件初始化 + 主任务调度器。
+  * 五个子任务分别放在独立文件：
+  *   task_led.c / task_beep.c / task_int.c(按键) / task_dht11.c / task_uart.c
+  * 共享对象（主任务句柄、SendUint）在 app_common.c/.h。
   *
-  * 串口命令（调试助手发送后加回车）：
-  *   1 : LED 每 500ms 闪烁（红灯亮/灭交替）
-  *   2 : LED 全灭
-  *   3 : 蜂鸣器响
-  *   4 : 蜂鸣器停
-  ******************************************************************
+  * 调度规则（时间片轮转）
+  * --------
+  *   主任务 vMainTask 优先级最高，按 红绿灯 -> 蜂鸣器 -> 按键 -> DHT11 -> 串口
+  *   顺序轮流给每个子任务分配一个 10ms 时间片：
+  *     - 放行子任务（vTaskResume + xTaskNotifyGive），由它占用 CPU；
+  *     - 子任务在 10ms 内完成并 xTaskNotifyGive(主任务) 报告 -> 主任务等满
+  *       剩余时间后切到下一个，保证每个子任务正好分配到 10ms；
+  *     - 超过 10ms 没有报告 -> 判定超时，主任务强制删除并重建该子任务，
+  *       然后自动切到下一个任务。
+  *
+  * 硬件：野火指南者 STM32F103VET6，72MHz
+  ******************************************************************************
   */
 
+#include "FreeRTOS.h"
+#include "task.h"
+
 #include "stm32f10x.h"
-#include "usart.h"
-#include <string.h>
+#include "bsp_usart.h"
+#include "bsp_led.h"
+#include "bsp_beep.h"
+#include "bsp_dht11.h"
+#include "app_common.h"
 
-/* ---------- 引脚定义 ---------- */
-#define LED_PORT         GPIOB
-#define LED_R_PIN        GPIO_Pin_5
-#define LED_G_PIN        GPIO_Pin_0
-#define LED_B_PIN        GPIO_Pin_1
-#define LED_PINS         (LED_R_PIN | LED_G_PIN | LED_B_PIN)
+/* 五个子任务的头文件 */
+#include "task_led.h"
+#include "task_beep.h"
+#include "task_int.h"
+#include "task_dht11.h"
+#include "task_uart.h"
 
-#define BEEP_PORT        GPIOA
-#define BEEP_PIN         GPIO_Pin_8
+/* ---------------- 可调参数 ---------------- */
+#define SLOT_BUDGET_MS      (10U)    /* 每个子任务的时间预算（题目要求的 10ms） */
 
-/* ---------- 蜂鸣音参数 ----------
- * TIM2: 72MHz / (71+1) = 1MHz, 每 500us 中断翻转 PA8 => 1kHz 蜂鸣
- */
-#define BEEP_TIM_FREQ_HZ  1000u
-#define TIM2_PRESCALER    71u
-#define TIM2_PERIOD       (1000000u / (2u * BEEP_TIM_FREQ_HZ) - 1u)
+/* 任务优先级：主任务最高，保证它独占调度权 */
+#define MAIN_TASK_PRIO      (4U)
+#define SLAVE_TASK_PRIO     (2U)
+#define MAIN_STACK_WORDS    (256U)
+#define SLAVE_STACK_WORDS   (256U)
 
-/* LED 闪烁间隔 500ms */
-#define LED_BLINK_MS     500
+/* ---------------- 调度器用的表 ---------------- */
+static TaskHandle_t g_slave[5]  = { NULL };
+static const char  *g_name[5]   = { "TRAFFIC", "BEEP", "KEY", "DHT11", "UART" };
+static uint32_t     g_round     = 0U;
 
-/* ---------- 状态变量 ---------- */
-static uint8_t  led_blink  = 0;   /* 0=灭, 1=500ms 闪烁 */
-static uint8_t  led_state   = 0;   /* 红灯当前是否点亮 */
-static uint8_t  beep_on     = 0;   /* 0=停, 1=响 */
-static uint16_t tick        = 0;   /* 毫秒计数 */
+typedef void (*SlaveFunc_t)(void *);
+static const SlaveFunc_t g_slaveFunc[5] = {
+    LED_Task, BEEP_Task, INT_Task, DHT11_Task, UART_Task
+};
 
-/* 简单毫秒延时（约 1ms/次，主循环时基） */
-static void Delay_ms(uint32_t ms)
+/* ---------------- 硬件初始化（调度器启动前，全部裸机完成） ---------------- */
+static void Hardware_Init(void)
 {
-    uint32_t i;
-    while (ms--) {
-        for (i = 0; i < 8000; i++) {
-            __NOP();
+    /* FreeRTOS 要求 Cortex-M3 使用优先级组 4，且全局只设置一次 */
+    NVIC_PriorityGroupConfig(NVIC_PriorityGroup_4);
+
+    LED_GPIO_Config();          /* PB5/PB0/PB1 推挽输出，默认全灭 */
+    LED_All_Off();
+
+    BEEP_Init();                /* PA8 推挽输出，默认静音 */
+
+    USART1_Config();            /* USART1 115200 + 接收中断 */
+
+    DHT11_Init();               /* PE6，内部含上电 1s 稳定延时（发生在调度器启动前） */
+}
+
+/* ---------------- 创建一个子任务并立即挂起 ---------------- */
+static TaskHandle_t Spawn_Slave(uint8_t index)
+{
+    TaskHandle_t h = NULL;
+
+    xTaskCreate(g_slaveFunc[index], g_name[index], SLAVE_STACK_WORDS,
+                (void *)(uint32_t)index, SLAVE_TASK_PRIO, &h);
+    configASSERT(h != NULL);
+    vTaskSuspend(h);            /* 创建后先挂起，由主任务点名才运行 */
+
+    return h;
+}
+
+/* ---------------- 主任务：调度器 ---------------- */
+static void vMainTask(void *arg)
+{
+    uint8_t i;
+
+    (void)arg;
+    USART1_SendString("\r\n=== FreeRTOS 1 main + 5 slaves start ===\r\n");
+    SendUint("slot budget = ", SLOT_BUDGET_MS, "ms\r\n");
+
+    for (i = 0U; i < 5U; i++)
+    {
+        g_slave[i] = Spawn_Slave(i);
+    }
+
+    for (;;)
+    {
+        SendUint("\r\n---- round ", ++g_round, " ----\r\n");
+
+        for (i = 0U; i < 5U; i++)
+        {
+            TickType_t t_start;
+            TickType_t elapsed;
+            TickType_t remain;
+
+            t_start = xTaskGetTickCount();      /* 记录本时间片起点 */
+
+            /* 清掉上一轮可能残留的“完成”通知，避免误判 */
+            xTaskNotifyStateClear(g_mainTask);
+
+            /* 放行本轮子任务，它占用 CPU 工作 */
+            vTaskResume(g_slave[i]);
+            xTaskNotifyGive(g_slave[i]);
+
+            /* 最多等 10ms */
+            if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(SLOT_BUDGET_MS)) != 0)
+            {
+                vTaskSuspend(g_slave[i]);   /* 已自我挂起，重复挂起无副作用 */
+
+                USART1_SendString("[SCHED] ");
+                USART1_SendString(g_name[i]);
+                USART1_SendString(": done, slot 10ms -> next\r\n");
+
+                /* 提前完成也占满自己的 10ms 时间片，五个子任务依次轮流各工作 10ms */
+                elapsed = xTaskGetTickCount() - t_start;
+                if (elapsed < pdMS_TO_TICKS(SLOT_BUDGET_MS))
+                {
+                    remain = pdMS_TO_TICKS(SLOT_BUDGET_MS) - elapsed;
+                    vTaskDelay(remain);
+                }
+            }
+            else
+            {
+                /* 超时：强制销毁并重建，防止半途状态污染后续轮次 */
+                USART1_SendString("[SCHED] ");
+                USART1_SendString(g_name[i]);
+                USART1_SendString(": TIMEOUT 10ms -> force switch\r\n");
+                vTaskDelete(g_slave[i]);
+                g_slave[i] = Spawn_Slave(i);
+            }
         }
     }
 }
 
-/* ---------- 蜂鸣器 TIM2 定时中断初始化 ---------- */
-static void BEEP_TIM2_Init(void)
-{
-    TIM_TimeBaseInitTypeDef tim;
-    NVIC_InitTypeDef        nvic;
-
-    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM2, ENABLE);
-
-    tim.TIM_Prescaler         = TIM2_PRESCALER;
-    tim.TIM_CounterMode       = TIM_CounterMode_Up;
-    tim.TIM_Period            = TIM2_PERIOD;
-    tim.TIM_ClockDivision     = TIM_CKD_DIV1;
-    tim.TIM_RepetitionCounter = 0;
-    TIM_TimeBaseInit(TIM2, &tim);
-
-    TIM_ITConfig(TIM2, TIM_IT_Update, ENABLE);
-
-    nvic.NVIC_IRQChannel                   = TIM2_IRQn;
-    nvic.NVIC_IRQChannelPreemptionPriority = 1;
-    nvic.NVIC_IRQChannelSubPriority        = 1;
-    nvic.NVIC_IRQChannelCmd                = ENABLE;
-    NVIC_Init(&nvic);
-
-    TIM_Cmd(TIM2, ENABLE);
-}
-
-static void Hardware_Init(void)
-{
-    GPIO_InitTypeDef gpio;
-
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA |
-                           RCC_APB2Periph_GPIOB, ENABLE);
-
-    /* RGB-LED：推挽输出，初始全灭（高电平熄灭） */
-    gpio.GPIO_Pin   = LED_PINS;
-    gpio.GPIO_Mode  = GPIO_Mode_Out_PP;
-    gpio.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(LED_PORT, &gpio);
-    GPIO_SetBits(LED_PORT, LED_PINS);
-
-    /* 蜂鸣器 PA8：推挽输出，初始低电平 = 不响 */
-    gpio.GPIO_Pin = BEEP_PIN;
-    GPIO_Init(BEEP_PORT, &gpio);
-    GPIO_ResetBits(BEEP_PORT, BEEP_PIN);
-
-    /* 蜂鸣音时基定时器 */
-    BEEP_TIM2_Init();
-
-    /* 串口：USART1 115200，接收中断 + 回显 */
-    BSP_USART_Init();
-    USART_SendString("STM32 Ready (115200 8N1)\r\n");
-    USART_SendString("1:LED blink 500ms  2:LED off  3:Buzzer on  4:Buzzer off\r\n");
-}
-
-static void LED_All_Off(void)
-{
-    GPIO_SetBits(LED_PORT, LED_PINS);
-}
-
-static void Beep_On(void)
-{
-    beep_on = 1;
-}
-
-static void Beep_Off(void)
-{
-    beep_on = 0;
-    GPIO_ResetBits(BEEP_PORT, BEEP_PIN);
-}
-
-/* 处理串口收到的一行命令 */
-static void USART_ProcessCommand(void)
-{
-    char *cmd = (char *)USART_RxBuffer();
-
-    if (strcmp(cmd, "1") == 0) {
-        led_blink = 1;
-        led_state = 1;
-        tick      = 0;
-        GPIO_ResetBits(LED_PORT, LED_R_PIN);   /* 先亮红灯 */
-        USART_SendString("1: LED blink 500ms\r\n");
-    } else if (strcmp(cmd, "2") == 0) {
-        led_blink = 0;
-        LED_All_Off();
-        USART_SendString("2: LED OFF\r\n");
-    } else if (strcmp(cmd, "3") == 0) {
-        Beep_On();
-        USART_SendString("3: BUZZER ON\r\n");
-    } else if (strcmp(cmd, "4") == 0) {
-        Beep_Off();
-        USART_SendString("4: BUZZER OFF\r\n");
-    } else {
-        USART_SendString("unknown: ");
-        USART_SendString(cmd);
-        USART_SendString("\r\n");
-    }
-
-    USART_RxClear();
-}
-
+/* ---------------- 入口 ---------------- */
 int main(void)
 {
     Hardware_Init();
 
-    while (1) {
-        /* 串口命令 */
-        if (USART_RxReady()) {
-            USART_ProcessCommand();
-        }
+    xTaskCreate(vMainTask, "MAIN", MAIN_STACK_WORDS, NULL, MAIN_TASK_PRIO, &g_mainTask);
+    configASSERT(g_mainTask != NULL);
 
-        /* LED 闪烁：每 500ms 红灯亮/灭交替 */
-        if (led_blink && (++tick >= LED_BLINK_MS)) {
-            tick = 0;
-            if (led_state) {
-                GPIO_SetBits(LED_PORT, LED_R_PIN);   /* 灭 */
-                led_state = 0;
-            } else {
-                GPIO_ResetBits(LED_PORT, LED_R_PIN); /* 亮 */
-                led_state = 1;
-            }
-        }
+    vTaskStartScheduler();      /* 正常不会返回 */
 
-        Delay_ms(1);
-    }
-}
-
-/* ===================== 中断服务函数 ===================== */
-
-/* TIM2 更新中断：蜂鸣开启时翻转 PA8，输出 1kHz 蜂鸣音 */
-void TIM2_IRQHandler(void)
-{
-    if (TIM_GetITStatus(TIM2, TIM_IT_Update) != RESET) {
-        if (beep_on) {
-            GPIO_WriteBit(BEEP_PORT, BEEP_PIN,
-                          (BitAction)(1 - GPIO_ReadOutputDataBit(BEEP_PORT, BEEP_PIN)));
-        }
-        TIM_ClearITPendingBit(TIM2, TIM_IT_Update);
+    for (;;)                    /* 堆空间不足时死在这里 */
+    {
     }
 }
