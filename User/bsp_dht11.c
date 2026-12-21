@@ -1,187 +1,130 @@
+/*
+ * bsp_dht11.c - DHT11 单总线温湿度传感器驱动
+ *   使用 bsp_timebase 的 72MHz SysTick 周期计数测量单总线时序。
+ *   支持运行时切换数据引脚（main 在 PE6/PB6/PC4/PC13 间自动探测）。
+ */
 #include "bsp_dht11.h"
+#include "bsp_timebase.h"
 
-/* DWT 周期计数器，用于精确的微秒级延时与脉宽测量 */
-#define DWT_CTRL_REG        (*(volatile uint32_t *)0xE0001000UL)
-#define DWT_CYCCNT_REG      (*(volatile uint32_t *)0xE0001004UL)
-#define DEMCR_REG           (*(volatile uint32_t *)0xE000EDFCUL)
+static GPIO_TypeDef *s_port = DHT11_GPIO_PORT;
+static uint16_t      s_pin  = DHT11_GPIO_PIN;
 
-#define DHT11_OUT_LOW()     (DHT11_GPIO_PORT->BRR  = DHT11_GPIO_PIN)
-#define DHT11_OUT_HIGH()    (DHT11_GPIO_PORT->BSRR = DHT11_GPIO_PIN)
-#define DHT11_IN()          (GPIO_ReadInputDataBit(DHT11_GPIO_PORT, DHT11_GPIO_PIN))
-
-static uint32_t s_cycles_per_us;
-
-static void DHT11_DWT_Init(void)
+static uint32_t DHT11_CyclesPerUs(void)
 {
-    DEMCR_REG       |= (1UL << 24);         /* TRCENA：使能 DWT */
-    DWT_CYCCNT_REG   = 0U;
-    DWT_CTRL_REG    |= 1UL;                 /* CYCCNTENA：启动周期计数 */
-    s_cycles_per_us  = SystemCoreClock / 1000000U;
+    uint32_t c = SystemCoreClock / 1000000U;
+    return (c == 0U) ? 72U : c;
 }
 
-static void DHT11_DelayUs(uint32_t us)
+static void DHT11_EnableClock(GPIO_TypeDef *port)
 {
-    uint32_t start = DWT_CYCCNT_REG;
-    uint32_t ticks = us * s_cycles_per_us;
-
-    while ((DWT_CYCCNT_REG - start) < ticks)
-    {
-    }
-}
-
-static void DHT11_DelayMs(uint32_t ms)
-{
-    DHT11_DelayUs(ms * 1000U);
+    if      (port == GPIOA) RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+    else if (port == GPIOB) RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
+    else if (port == GPIOC) RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOC, ENABLE);
+    else if (port == GPIOD) RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOD, ENABLE);
+    else if (port == GPIOE) RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOE, ENABLE);
+    else if (port == GPIOF) RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOF, ENABLE);
+    else if (port == GPIOG) RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOG, ENABLE);
+    else { }
 }
 
 static void DHT11_ModeOut(void)
 {
-    GPIO_InitTypeDef GPIO_InitStructure;
-
-    GPIO_InitStructure.GPIO_Pin   = DHT11_GPIO_PIN;
-    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_Out_PP;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(DHT11_GPIO_PORT, &GPIO_InitStructure);
+    GPIO_InitTypeDef g;
+    g.GPIO_Pin   = s_pin;
+    g.GPIO_Speed = GPIO_Speed_50MHz;
+    g.GPIO_Mode  = GPIO_Mode_Out_PP;
+    GPIO_Init(s_port, &g);
 }
 
 static void DHT11_ModeIn(void)
 {
-    GPIO_InitTypeDef GPIO_InitStructure;
-
-    GPIO_InitStructure.GPIO_Pin   = DHT11_GPIO_PIN;
-    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_IPU;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(DHT11_GPIO_PORT, &GPIO_InitStructure);
+    GPIO_InitTypeDef g;
+    g.GPIO_Pin   = s_pin;
+    g.GPIO_Speed = GPIO_Speed_50MHz;
+    g.GPIO_Mode  = GPIO_Mode_IPU;
+    GPIO_Init(s_port, &g);
 }
 
-/* 等待总线变为指定电平，超时返回 DHT11_ERROR */
-static uint8_t DHT11_WaitLevel(uint8_t level, uint32_t timeout_us)
+void DHT11_SetPin(GPIO_TypeDef *port, uint16_t pin)
 {
-    uint32_t start = DWT_CYCCNT_REG;
-    uint32_t max   = timeout_us * s_cycles_per_us;
-
-    while (DHT11_IN() != level)
-    {
-        if ((DWT_CYCCNT_REG - start) > max)
-        {
-            return DHT11_ERROR;
-        }
-    }
-    return DHT11_OK;
-}
-
-/* 读一个字节：每位以 50us 低电平开始，高电平 26~28us 为 0、70us 为 1 */
-static uint8_t DHT11_ReadByte(uint8_t *byte)
-{
-    uint8_t  i;
-    uint8_t  value = 0;
-    uint32_t t0;
-    uint32_t high_cycles;
-
-    for (i = 0; i < 8; i++)
-    {
-        if (DHT11_WaitLevel(1, 100) != DHT11_OK)     /* 等 50us 低电平结束 */
-        {
-            return DHT11_ERROR;
-        }
-
-        t0 = DWT_CYCCNT_REG;
-
-        if (DHT11_WaitLevel(0, 100) != DHT11_OK)     /* 等当前位高电平结束 */
-        {
-            return DHT11_ERROR;
-        }
-
-        high_cycles = DWT_CYCCNT_REG - t0;
-
-        value <<= 1;
-        if (high_cycles > 45U * s_cycles_per_us)     /* 大于 45us 判为 1 */
-        {
-            value |= 0x01;
-        }
-    }
-
-    *byte = value;
-    return DHT11_OK;
+    s_port = port;
+    s_pin  = pin;
+    DHT11_EnableClock(port);
+    DHT11_ModeOut();
+    GPIO_SetBits(s_port, s_pin);
+    DelayMs(2U);
 }
 
 void DHT11_Init(void)
 {
-    GPIO_InitTypeDef GPIO_InitStructure;
-
-    RCC_APB2PeriphClockCmd(DHT11_GPIO_CLK, ENABLE);
-
-    GPIO_InitStructure.GPIO_Pin   = DHT11_GPIO_PIN;
-    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_Out_PP;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(DHT11_GPIO_PORT, &GPIO_InitStructure);
-
-    DHT11_OUT_HIGH();               /* 空闲状态总线拉高 */
-
-    DHT11_DWT_Init();
-    DHT11_DelayMs(1000);            /* 上电后传感器需约 1s 稳定 */
+    DHT11_SetPin(DHT11_GPIO_PORT, DHT11_GPIO_PIN);
 }
 
-/*
- * 读一次温湿度
- * 返回 DHT11_OK 成功，DHT11_ERROR 无响应 / 时序错误 / 校验失败
- * 两次读取间隔建议不小于 1s，这里由调用者控制
- */
-uint8_t DHT11_Read(DHT11_Data_TypeDef *data)
+void DHT11_Start(void)
 {
-    uint8_t buf[5];
-    uint8_t i;
-
-    /* 主机发送起始信号：拉低至少 18ms，再拉高 20~40us 后释放 */
     DHT11_ModeOut();
-    DHT11_OUT_LOW();
-    DHT11_DelayMs(20);
-    DHT11_OUT_HIGH();
-    DHT11_DelayUs(30);
-    DHT11_ModeIn();
+    GPIO_ResetBits(s_port, s_pin);
+}
 
-    /* 从机响应：80us 低电平 + 80us 高电平 */
-    if (DHT11_WaitLevel(0, 100) != DHT11_OK)     /* 等从机拉低 */
-    {
-        goto fail;
-    }
-    if (DHT11_WaitLevel(1, 150) != DHT11_OK)     /* 等 80us 低电平结束 */
-    {
-        goto fail;
-    }
-    if (DHT11_WaitLevel(0, 150) != DHT11_OK)     /* 等 80us 高电平结束 */
-    {
-        goto fail;
-    }
+/* 等待引脚变为 level，超时 timeout_us 微秒，成功返回 1 */
+static uint8_t DHT11_WaitLevel(uint8_t level, uint32_t timeout_us)
+{
+    uint32_t start = Timebase_Ticks();
+    uint32_t limit = timeout_us * DHT11_CyclesPerUs();
 
-    for (i = 0; i < 5; i++)
+    while (Timebase_Elapsed(start) < limit)
     {
-        if (DHT11_ReadByte(&buf[i]) != DHT11_OK)
+        if (GPIO_ReadInputDataBit(s_port, s_pin) == level)
         {
-            goto fail;
+            return 1U;
         }
     }
+    return 0U;
+}
 
-    /* 等从机释放总线后恢复空闲高电平 */
-    DHT11_WaitLevel(1, 100);
-    DHT11_ModeOut();
-    DHT11_OUT_HIGH();
+uint8_t DHT11_ReadAfterStart(DHT11_Data_TypeDef *data)
+{
+    uint8_t bits[5] = {0U, 0U, 0U, 0U, 0U};
+    uint8_t i;
+    uint8_t idx;
 
-    /* 校验和：湿度整数 + 湿度小数 + 温度整数 + 温度小数 */
-    if ((uint8_t)(buf[0] + buf[1] + buf[2] + buf[3]) != buf[4])
+    DHT11_ModeIn();                         /* 释放总线，靠上拉保持高电平 */
+
+    /* 传感器应答：约 80us 低 -> 约 80us 高 -> 开始输出数据（低 50us） */
+    if (!DHT11_WaitLevel(0U, 120U)) return DHT11_ERROR;
+    if (!DHT11_WaitLevel(1U, 200U)) return DHT11_ERROR;
+    if (!DHT11_WaitLevel(0U, 200U)) return DHT11_ERROR;
+
+    for (i = 0U; i < 40U; i++)
+    {
+        uint32_t t0, dur;
+        uint8_t  bit;
+
+        if (!DHT11_WaitLevel(1U, 120U)) return DHT11_ERROR;   /* 等 50us 低电平结束 */
+        t0 = Timebase_Ticks();
+        if (!DHT11_WaitLevel(0U, 150U)) return DHT11_ERROR;   /* 测量高电平宽度 */
+        dur = Timebase_Elapsed(t0);
+        bit = (dur > (40U * DHT11_CyclesPerUs())) ? 1U : 0U;  /* >40us 为 1 */
+
+        idx = (uint8_t)(i >> 3);
+        bits[idx] = (uint8_t)((bits[idx] << 1) | bit);
+    }
+
+    if ((uint8_t)(bits[0] + bits[1] + bits[2] + bits[3]) != bits[4])
     {
         return DHT11_ERROR;
     }
 
-    data->humi_int = buf[0];
-    data->humi_dec = buf[1];
-    data->temp_int = buf[2];
-    data->temp_dec = buf[3];
-
+    data->humi_int = bits[0];
+    data->humi_dec = bits[1];
+    data->temp_int = bits[2];
+    data->temp_dec = bits[3];
     return DHT11_OK;
+}
 
-fail:
-    DHT11_ModeOut();
-    DHT11_OUT_HIGH();
-    return DHT11_ERROR;
+uint8_t DHT11_Read(DHT11_Data_TypeDef *data)
+{
+    DHT11_Start();
+    DelayMs(20U);
+    return DHT11_ReadAfterStart(data);
 }
